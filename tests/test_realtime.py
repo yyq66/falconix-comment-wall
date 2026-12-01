@@ -90,6 +90,68 @@ class RealtimeTests(unittest.TestCase):
         with self.assertRaises(WebSocketDisconnect):
             with self.client.websocket_connect("/api/ws"):
                 pass
+
+    def create_drag_note(self):
+        self.client.cookies.clear()
+        self.client.cookies.set('wall_session', self.cookies['demo_a'])
+        id = str(uuid.uuid4())
+        board = self.client.post('/api/comments', json={'request_id': id, 'content_html': '<p>实时拖动</p>', 'x': 200, 'y': 200}).json()
+        return id, board
+
+    def test_drag_preview_is_visible_before_save_and_survives_other_updates(self):
+        id, before = self.create_drag_note()
+        with self.connect() as a, self.connect('demo_b') as b:
+            self.next_type(a, 'board'); self.next_type(b, 'board')
+            preview = {'type': 'move_preview', 'id': id, 'drag_id': 'drag-one', 'x': 350, 'y': 280, 'position_version': 1}
+            a.send_json(preview)
+            self.assertEqual(self.next_type(b, 'move_preview'), preview)
+            self.assertEqual(self.client.get('/api/board').json(), before)
+            liked = self.client.put(f'/api/comments/{id}/like', json={'liked': True})
+            self.next_type(b, 'board')
+            self.assertIn(id, self.app.state.hub.previews)
+            with self.connect('demo_b') as joined:
+                self.next_type(joined, 'board')
+                self.assertEqual(self.next_type(joined, 'move_preview'), preview)
+            saved = self.client.patch(f'/api/comments/{id}/position', json={'x': 350, 'y': 280, 'position_version': 1})
+            snapshot = self.next_type(b, 'board')['board']
+            note = next(n for n in snapshot['comments'] if n['id'] == id)
+            self.assertEqual((note['x'], note['y'], note['position_version']), (350, 280, 2))
+            self.assertEqual(snapshot, saved.json())
+            self.assertNotIn(id, self.app.state.hub.previews)
+
+    def test_drag_cancel_and_disconnect_restore_durable_position(self):
+        id, before = self.create_drag_note()
+        with self.connect('demo_b') as b:
+            self.next_type(b, 'board')
+            with self.connect() as a:
+                self.next_type(a, 'board')
+                a.send_json({'type': 'move_preview', 'id': id, 'drag_id': 'cancel-me', 'x': 400, 'y': 300, 'position_version': 1})
+                self.next_type(b, 'move_preview')
+                a.send_json({'type': 'move_cancel', 'id': id, 'drag_id': 'cancel-me'})
+                self.assertEqual(self.next_type(b, 'move_cancel')['id'], id)
+                self.assertNotIn(id, self.app.state.hub.previews)
+            with self.connect() as a:
+                self.next_type(a, 'board')
+                a.send_json({'type': 'move_preview', 'id': id, 'drag_id': 'disconnect-me', 'x': 450, 'y': 350, 'position_version': 1})
+                self.next_type(b, 'move_preview')
+            self.assertEqual(self.next_type(b, 'move_cancel')['drag_id'], 'disconnect-me')
+            self.assertEqual(self.client.get('/api/board').json(), before)
+
+    def test_drag_preview_rejects_non_author_invalid_and_stale_positions(self):
+        id, before = self.create_drag_note()
+        from unittest.mock import patch
+        with self.connect('demo_b') as b, patch('backend.realtime.time.monotonic', side_effect=lambda: 1000 + len(self.app.state.hub.preview_times)):
+            self.next_type(b, 'board')
+            b.send_json({'type': 'move_preview', 'id': id, 'drag_id': 'forbidden', 'x': 300, 'y': 300, 'position_version': 1})
+            b.send_text('ping'); self.next_type(b, 'pong')
+            self.assertNotIn(id, self.app.state.hub.previews)
+        for values in [{'x': -1}, {'x': True}, {'y': 6000}, {'position_version': 99}]:
+            with self.connect() as a:
+                self.next_type(a, 'board')
+                a.send_json({'type': 'move_preview', 'id': id, 'drag_id': 'invalid', 'x': 300, 'y': 300, 'position_version': 1, **values})
+                a.send_text('ping'); self.next_type(a, 'pong')
+                self.assertNotIn(id, self.app.state.hub.previews)
+        self.assertEqual(self.client.get('/api/board').json(), before)
         with self.assertRaises(WebSocketDisconnect):
             with self.client.websocket_connect("/api/ws", headers={"cookie": f'wall_session={self.cookies["demo_a"]}', "origin": "https://other.example"}):
                 pass

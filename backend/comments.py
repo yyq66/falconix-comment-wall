@@ -95,6 +95,7 @@ def store_sentiment(db, comment, result, signature):
 
 async def publish_board(request):
     snapshot = board_snapshot(request.app)
+    request.app.state.hub.prune_previews(snapshot)
     await request.app.state.hub.broadcast({"type": "board", "board": snapshot})
     return snapshot
 

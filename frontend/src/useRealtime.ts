@@ -1,7 +1,8 @@
 import { onMounted, onBeforeUnmount, ref } from 'vue'
 import type { Board, User } from './api'
 
-export function useRealtime(callbacks: { board: (value: Board) => void; members: (value: User[]) => void; expired: () => void }) {
+export interface MovePreview { type: 'move_preview' | 'move_cancel'; id: string; drag_id: string; x?: number; y?: number; position_version?: number }
+export function useRealtime(callbacks: { board: (value: Board) => void; members: (value: User[]) => void; expired: () => void; preview: (value: MovePreview) => void; resetPreviews: () => void }) {
   const status = ref<'connecting' | 'online' | 'offline'>('connecting')
   let socket: WebSocket | null = null
   let retry: ReturnType<typeof setTimeout> | undefined
@@ -34,6 +35,7 @@ export function useRealtime(callbacks: { board: (value: Board) => void; members:
           attempts = 0
           status.value = 'online'
         } else if (message.type === 'presence') callbacks.members(message.members)
+        else if (message.type === 'move_preview' || message.type === 'move_cancel') callbacks.preview(message)
       } catch { ws.close() }
     }
     ws.onclose = event => {
@@ -41,6 +43,7 @@ export function useRealtime(callbacks: { board: (value: Board) => void; members:
       clearInterval(heartbeat)
       status.value = 'offline'
       callbacks.members([])
+      callbacks.resetPreviews()
       if (event.code === 1008) { stopped = true; callbacks.expired(); return }
       retry = setTimeout(connect, Math.min(10000, 700 * 2 ** Math.min(attempts++, 4)) + Math.random() * 300)
     }
@@ -53,11 +56,14 @@ export function useRealtime(callbacks: { board: (value: Board) => void; members:
     connect()
   }
   function online() { if (status.value !== 'online') reconnect() }
-  function offline() { status.value = 'offline'; clearInterval(heartbeat); socket?.close(); callbacks.members([]) }
+  function offline() { status.value = 'offline'; clearInterval(heartbeat); socket?.close(); callbacks.members([]); callbacks.resetPreviews() }
   onMounted(() => { connect(); window.addEventListener('online', online); window.addEventListener('offline', offline) })
   onBeforeUnmount(() => {
     stopped = true; clearTimeout(retry); clearInterval(heartbeat); socket?.close()
     callbacks.members([]); window.removeEventListener('online', online); window.removeEventListener('offline', offline)
   })
-  return { status, reconnect }
+  function sendPreview(value: MovePreview) {
+    if (socket?.readyState === WebSocket.OPEN && socket.bufferedAmount < 16384) socket.send(JSON.stringify(value))
+  }
+  return { status, reconnect, sendPreview }
 }

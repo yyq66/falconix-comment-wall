@@ -3,7 +3,7 @@ import { computed, nextTick, onMounted, onBeforeUnmount, onUpdated, ref } from '
 import { api, ApiError, type Board, type Note, type User } from '../api'
 import Icon from './Icon.vue'
 import NoteEditor from './NoteEditor.vue'
-import { useRealtime } from '../useRealtime'
+import { useRealtime, type MovePreview } from '../useRealtime'
 
 const props = defineProps<{ user: User }>()
 const emit = defineEmits<{ expired: []; notify: [text: string]; members: [value: User[]] }>()
@@ -49,8 +49,9 @@ const arrangedPositions = computed(() => {
   })
   return result
 })
-function notePosition(note: Note) { return organized.value ? arrangedPositions.value[note.id] || note : note }
-const worldWidth = computed(() => organized.value ? arrangedCanvasWidth.value : Math.max(1748, width.value / scale.value + 400, ...board.value.comments.map(n => n.x + 360)))
+const previews = ref<Record<string, { x: number; y: number; version: number; dragId: string; seen: number }>>({})
+function notePosition(note: Note) { return organized.value ? arrangedPositions.value[note.id] || note : dragging.value === note.id || busyMoves.value.has(note.id) ? note : previews.value[note.id] || note }
+const worldWidth = computed(() => organized.value ? arrangedCanvasWidth.value : Math.max(1748, width.value / scale.value + 400, ...board.value.comments.map(n => notePosition(n).x + 360)))
 const worldHeight = computed(() => Math.max(1010, height.value / scale.value + 400, ...board.value.comments.map(n => notePosition(n).y + (noteHeights.value[n.id] || 360) + 160)))
 const savedAt = computed(() => Math.max(0, ...board.value.comments.map(n => n.updated_at)))
 const busyLikes = ref(new Set<string>())
@@ -61,15 +62,22 @@ const panning = ref(false)
 let pan: { pointerId: number; startX: number; startY: number; left: number; top: number; moved: boolean } | null = null
 let suppressClickUntil = 0
 let freeView = { left: 0, top: 0 }
-let drag: { id: string; startX: number; startY: number; x: number; y: number; version: number } | null = null
-const { status, reconnect } = useRealtime({
+let drag: { id: string; startX: number; startY: number; x: number; y: number; version: number; dragId: string } | null = null
+let previewTimer: ReturnType<typeof setInterval> | undefined
+let expiryTimer: ReturnType<typeof setInterval> | undefined
+const { status, reconnect, sendPreview } = useRealtime({
   board: value => { applyBoard(value); pending.value = false; loadError.value = '' },
   members: value => emit('members', value),
   expired: () => emit('expired'),
+  preview: receivePreview,
+  resetPreviews: () => { previews.value = {} },
 })
 let observer: ResizeObserver | undefined
 onMounted(() => {
   load()
+  expiryTimer = setInterval(() => {
+    for (const [id, preview] of Object.entries(previews.value)) if (Date.now() - preview.seen > 3500) delete previews.value[id]
+  }, 500)
   observer = new ResizeObserver(entries => {
     width.value = entries[0]?.contentRect.width || 1748
     height.value = entries[0]?.contentRect.height || 1010
@@ -81,6 +89,8 @@ onMounted(() => {
 })
 onBeforeUnmount(() => {
   observer?.disconnect()
+  cancelDrag()
+  clearInterval(expiryTimer)
   resetPan()
   window.removeEventListener('keydown', pressSpace)
   window.removeEventListener('keyup', releaseSpace)
@@ -105,12 +115,31 @@ function applyBoard(value: Board) {
   if (value.revision < board.value.revision) return
   const current = drag && board.value.comments.find(n => n.id === drag!.id)
   if (current) value.comments = value.comments.map(note => note.id === current.id ? { ...note, x: current.x, y: current.y } : note)
+  value.comments = value.comments.map(note => {
+    const local = busyMoves.value.has(note.id) && board.value.comments.find(n => n.id === note.id && n.position_version === note.position_version)
+    return local ? { ...note, x: local.x, y: local.y } : note
+  })
+  for (const [id, preview] of Object.entries(previews.value)) if (!value.comments.some(n => n.id === id && n.position_version === preview.version)) delete previews.value[id]
   board.value = value
   if (drag && !value.comments.some(n => n.id === drag!.id)) { drag = null; dragging.value = null }
   if (selected.value && editorOpen.value && !value.comments.some(n => n.id === selected.value!.id)) {
     editorOpen.value = false; selected.value = null; tool.value = 'select'
     emit('notify', '贴纸已删除，评论墙已同步')
   }
+}
+function receivePreview(value: MovePreview) {
+  if (value.type === 'move_cancel') {
+    if (previews.value[value.id]?.dragId === value.drag_id) delete previews.value[value.id]
+    return
+  }
+  const note = board.value.comments.find(n => n.id === value.id)
+  if (!note || note.position_version !== value.position_version || !Number.isFinite(value.x) || !Number.isFinite(value.y)) return
+  previews.value[value.id] = { x: value.x!, y: value.y!, version: value.position_version!, dragId: value.drag_id, seen: Date.now() }
+}
+function publishDrag() {
+  if (!drag) return
+  const note = board.value.comments.find(n => n.id === drag!.id)
+  if (note) sendPreview({ type: 'move_preview', id: note.id, drag_id: drag.dragId, x: note.x, y: note.y, position_version: drag.version })
 }
 function addAt(event: MouseEvent) {
   if (tool.value !== 'add' || pending.value) return
@@ -155,8 +184,10 @@ function startDrag(event: PointerEvent, note: Note) {
   event.preventDefault()
   const target = event.currentTarget as HTMLElement
   target.setPointerCapture(event.pointerId)
-  drag = { id: note.id, startX: event.clientX, startY: event.clientY, x: note.x, y: note.y, version: note.position_version }
+  drag = { id: note.id, startX: event.clientX, startY: event.clientY, x: note.x, y: note.y, version: note.position_version, dragId: crypto.randomUUID() }
   dragging.value = note.id
+  clearInterval(previewTimer)
+  previewTimer = setInterval(publishDrag, 80)
 }
 function moveDrag(event: PointerEvent) {
   if (!drag) return
@@ -174,13 +205,19 @@ async function persistPosition(note: Note, version: number) {
 function endDrag(event: PointerEvent) {
   if (!drag) return
   const current = drag; drag = null; dragging.value = null
+  clearInterval(previewTimer)
   const target = event.currentTarget as HTMLElement
   if (target.hasPointerCapture(event.pointerId)) target.releasePointerCapture(event.pointerId)
   const note = board.value.comments.find(n => n.id === current.id)
-  if (note && (Math.abs(note.x - current.x) > 1 || Math.abs(note.y - current.y) > 1)) persistPosition(note, current.version)
+  if (note && (Math.abs(note.x - current.x) > 1 || Math.abs(note.y - current.y) > 1)) {
+    persistPosition(note, current.version).finally(() => sendPreview({ type: 'move_cancel', id: current.id, drag_id: current.dragId }))
+  } else sendPreview({ type: 'move_cancel', id: current.id, drag_id: current.dragId })
 }
 function cancelDrag() {
+  clearInterval(previewTimer)
   if (!drag) return
+  sendPreview({ type: 'move_cancel', id: drag.id, drag_id: drag.dragId })
+  delete previews.value[drag.id]
   const note = board.value.comments.find(n => n.id === drag!.id)
   if (note) { note.x = drag.x; note.y = drag.y }
   drag = null; dragging.value = null
