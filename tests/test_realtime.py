@@ -90,6 +90,9 @@ class RealtimeTests(unittest.TestCase):
         with self.assertRaises(WebSocketDisconnect):
             with self.client.websocket_connect("/api/ws"):
                 pass
+        with self.assertRaises(WebSocketDisconnect):
+            with self.client.websocket_connect("/api/ws", headers={"cookie": f'wall_session={self.cookies["demo_a"]}', "origin": "https://other.example"}):
+                pass
 
     def create_drag_note(self):
         self.client.cookies.clear()
@@ -106,7 +109,7 @@ class RealtimeTests(unittest.TestCase):
             a.send_json(preview)
             self.assertEqual(self.next_type(b, 'move_preview'), preview)
             self.assertEqual(self.client.get('/api/board').json(), before)
-            liked = self.client.put(f'/api/comments/{id}/like', json={'liked': True})
+            self.client.put(f'/api/comments/{id}/like', json={'liked': True})
             self.next_type(b, 'board')
             self.assertIn(id, self.app.state.hub.previews)
             with self.connect('demo_b') as joined:
@@ -139,8 +142,7 @@ class RealtimeTests(unittest.TestCase):
 
     def test_drag_preview_rejects_non_author_invalid_and_stale_positions(self):
         id, before = self.create_drag_note()
-        from unittest.mock import patch
-        with self.connect('demo_b') as b, patch('backend.realtime.time.monotonic', side_effect=lambda: 1000 + len(self.app.state.hub.preview_times)):
+        with self.connect('demo_b') as b:
             self.next_type(b, 'board')
             b.send_json({'type': 'move_preview', 'id': id, 'drag_id': 'forbidden', 'x': 300, 'y': 300, 'position_version': 1})
             b.send_text('ping'); self.next_type(b, 'pong')
@@ -152,6 +154,3 @@ class RealtimeTests(unittest.TestCase):
                 a.send_text('ping'); self.next_type(a, 'pong')
                 self.assertNotIn(id, self.app.state.hub.previews)
         self.assertEqual(self.client.get('/api/board').json(), before)
-        with self.assertRaises(WebSocketDisconnect):
-            with self.client.websocket_connect("/api/ws", headers={"cookie": f'wall_session={self.cookies["demo_a"]}', "origin": "https://other.example"}):
-                pass
